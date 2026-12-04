@@ -1,0 +1,336 @@
+name: Build Java monorepo images with Nx
+
+on:
+  workflow_call:
+    inputs:
+      base_sha:
+        description: 'Override base SHA (for manual builds)'
+        required: false
+        type: string
+      head_sha:
+        description: 'Override head SHA (for manual builds)'
+        required: false
+        type: string
+      main_branch:
+        description: 'Main branch name for SHA comparison'
+        required: false
+        type: string
+        default: 'main'
+      applications_file:
+        description: 'JSON file that maps Nx projects to their image context and ECR repository'
+        required: false
+        type: string
+        default: '.github/scripts/staging-applications.json'
+      aws_region:
+        description: 'AWS Region'
+        required: false
+        type: string
+        default: 'eu-west-1'
+      runner:
+        description: 'Runner label for the jobs that run Gradle'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+    outputs:
+      old_sha:
+        description: 'Base SHA used for comparison'
+        value: ${{ jobs.discover-services.outputs.old_sha }}
+      new_sha:
+        description: 'Head SHA used for comparison'
+        value: ${{ jobs.discover-services.outputs.new_sha }}
+      matrix_json:
+        description: 'JSON matrix of registered applications with their affected flag'
+        value: ${{ jobs.discover-services.outputs.matrix_json }}
+      version_name:
+        description: 'Version tag from git describe'
+        value: ${{ jobs.discover-services.outputs.version_name }}
+      platform_sha:
+        description: 'SHA of the platform submodule'
+        value: ${{ jobs.discover-services.outputs.platform_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  discover-services:
+    name: Discover and check affected services
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      old_sha: ${{ steps.shas.outputs.base }}
+      new_sha: ${{ steps.shas.outputs.head }}
+      matrix_json: ${{ steps.matrix.outputs.json }}
+      version_name: ${{ steps.version.outputs.name }}
+      platform_sha: ${{ steps.platform.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          ssh-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: 21
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Set Nx comparison SHAs
+        id: nx-shas
+        if: ${{ inputs.base_sha == '' && !startsWith(github.ref, 'refs/tags/') }}
+        uses: nrwl/nx-set-shas@v5
+        with:
+          main-branch-name: ${{ inputs.main_branch }}
+      # Checkout with fetch-depth: 0 already fetches all tags.
+      - name: Resolve comparison SHAs
+        id: shas
+        env:
+          BASE_SHA_INPUT: ${{ inputs.base_sha }}
+          HEAD_SHA_INPUT: ${{ inputs.head_sha }}
+          NX_BASE_SHA: ${{ steps.nx-shas.outputs.base }}
+          NX_HEAD_SHA: ${{ steps.nx-shas.outputs.head }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          if [[ -n "$BASE_SHA_INPUT" ]]; then
+            base="$BASE_SHA_INPUT"
+            head="$HEAD_SHA_INPUT"
+          elif [[ "$IS_TAG" == "true" ]]; then
+            # Compare against the previous tag; without one, every application counts as affected.
+            if previous_tag=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null); then
+              base=$(git rev-parse "${previous_tag}^{commit}")
+            else
+              base=""
+            fi
+            head="$GITHUB_SHA"
+          else
+            base="$NX_BASE_SHA"
+            head="$NX_HEAD_SHA"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=${head:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Determine image version
+        id: version
+        run: |
+          version=$(git describe --tags 2>/dev/null || echo "v0.0.0")
+          echo "name=$version" >> "$GITHUB_OUTPUT"
+      - name: Determine platform SHA
+        id: platform
+        run: |
+          # Without a platform submodule, this repository is the platform itself.
+          if platform_sha=$(git rev-parse HEAD:platform 2>/dev/null); then
+            echo "sha=$platform_sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache Nx installation
+        uses: actions/cache@v6
+        with:
+          path: .nx/installation
+          key: nx-installation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('nx.json') }}
+          restore-keys: nx-installation-${{ runner.os }}-${{ runner.arch }}-
+      - name: Initialize Nx wrapper
+        run: ./nx --version
+      # Every registered application gets an image; the affected flag decides between build and retag.
+      - name: Generate application matrix
+        id: matrix
+        env:
+          NX_WRAPPER_SKIP_INSTALL: 'true'
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+          APPLICATIONS_FILE: ${{ inputs.applications_file }}
+        run: |
+          set -euo pipefail
+
+          task_graph="$RUNNER_TEMP/shadowjar-task-graph.json"
+          project_graph="$RUNNER_TEMP/project-graph.json"
+          if [[ -n "$BASE_SHA" ]]; then
+            ./nx affected -t shadowJar --base="$BASE_SHA" --head="$HEAD_SHA" --graph="$task_graph"
+          else
+            ./nx run-many -t shadowJar --graph="$task_graph"
+          fi
+          ./nx graph --file="$project_graph"
+
+          jq -r -n \
+            --slurpfile applications "$APPLICATIONS_FILE" \
+            --slurpfile projectGraph "$project_graph" \
+            '[$projectGraph[0].graph.nodes[] | select(.data.targets.shadowJar != null) | .name]
+              - ($applications[0] | keys) | sort | .[]' |
+            while IFS= read -r project; do
+              echo "::notice::$project has a shadowJar target but no entry in $APPLICATIONS_FILE, so no image is built"
+            done
+
+          matrix=$(jq -c -n \
+            --slurpfile applications "$APPLICATIONS_FILE" \
+            --slurpfile graph "$task_graph" \
+            --slurpfile projectGraph "$project_graph" '
+            ($applications[0] // error("Applications file is empty")) as $apps
+            | ($graph[0].tasks.tasks // error("Expected an Nx task graph with tasks.tasks")) as $tasks
+            | ($projectGraph[0].graph.nodes // error("Expected an Nx project graph with graph.nodes")) as $nodes
+            | [$tasks[] | select(.target.target == "shadowJar") | .target.project] as $affected
+            | [$nodes[] | select(.data.targets.shadowJar != null) | .name] as $packaged
+            | $apps
+            | to_entries
+            | map(
+                .key as $project
+                | .value as $app
+                | if any($packaged[]; . == $project) | not then
+                    error("\($project) is registered but has no shadowJar target")
+                  elif ($app.context // "" | length) == 0 or ($app.repository // "" | length) == 0 then
+                    error("\($project) needs a context and a repository")
+                  else
+                    {
+                      service: ($project | split(":") | last),
+                      project: $project,
+                      context: $app.context,
+                      dockerfile: ($app.dockerfile // "Dockerfile"),
+                      repository: $app.repository,
+                      affected: any($affected[]; . == $project)
+                    }
+                  end
+              )
+            | sort_by(.service)')
+
+          jq . <<< "$matrix"
+          echo "json=$matrix" >> "$GITHUB_OUTPUT"
+          if jq -e 'any(.[]; .affected)' <<< "$matrix" > /dev/null; then
+            echo "any_affected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any_affected=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check affected projects
+        if: ${{ steps.matrix.outputs.any_affected == 'true' }}
+        env:
+          NX_WRAPPER_SKIP_INSTALL: 'true'
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          if [[ -n "$BASE_SHA" ]]; then
+            ./nx affected -t check --base="$BASE_SHA" --head="$HEAD_SHA"
+          else
+            ./nx run-many -t check
+          fi
+
+  build-images:
+    name: 'Build-Image: ${{ matrix.item.service }}'
+    needs: discover-services
+    if: ${{ needs.discover-services.outputs.matrix_json != '[]' }}
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJson(needs.discover-services.outputs.matrix_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          ssh-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: 21
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      # Unaffected applications reuse the image of the comparison base under both new tags
+      # and are rebuilt if that image is missing.
+      - name: Build or retag image
+        env:
+          SERVICE: ${{ matrix.item.service }}
+          PROJECT: ${{ matrix.item.project }}
+          CONTEXT: ${{ matrix.item.context }}
+          DOCKERFILE: ${{ matrix.item.dockerfile }}
+          REPOSITORY: ${{ matrix.item.repository }}
+          AFFECTED: ${{ matrix.item.affected }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          AWS_REGION: ${{ inputs.aws_region }}
+          OLD_SHA: ${{ needs.discover-services.outputs.old_sha }}
+          NEW_SHA: ${{ needs.discover-services.outputs.new_sha }}
+          VERSION_NAME: ${{ needs.discover-services.outputs.version_name }}
+          DOCKER_BUILDKIT: 1
+          BUILDX_NO_DEFAULT_ATTESTATIONS: 1
+        run: |
+          set -euo pipefail
+
+          tag_old="sha-${OLD_SHA}"
+          tag_new="sha-${NEW_SHA}"
+
+          put_tag() {
+            local manifest="$1" tag="$2" error
+            if error=$(aws ecr put-image \
+              --region "$AWS_REGION" \
+              --repository-name "$REPOSITORY" \
+              --image-tag "$tag" \
+              --image-manifest "$manifest" 2>&1 >/dev/null); then
+              return 0
+            fi
+            # The tag already points to this manifest, for example after a re-run.
+            [[ "$error" == *ImageAlreadyExistsException* ]] && return 0
+            echo "$error" >&2
+            return 1
+          }
+
+          retag() {
+            [[ -n "$OLD_SHA" ]] || return 1
+
+            manifest="$(aws ecr batch-get-image \
+              --region "$AWS_REGION" \
+              --repository-name "$REPOSITORY" \
+              --image-ids imageTag="$tag_old" \
+              --accepted-media-types \
+                application/vnd.oci.image.index.v1+json \
+                application/vnd.docker.distribution.manifest.list.v2+json \
+                application/vnd.oci.image.manifest.v1+json \
+                application/vnd.docker.distribution.manifest.v2+json \
+              --query 'images[0].imageManifest' \
+              --output text 2>/dev/null || true)"
+
+            [[ -z "$manifest" || "$manifest" == "None" ]] && return 1
+
+            put_tag "$manifest" "$tag_new" && put_tag "$manifest" "$VERSION_NAME"
+          }
+
+          build_and_push() {
+            echo "BUILD+PUSH $SERVICE -> $ECR_REGISTRY/$REPOSITORY:$tag_new, $VERSION_NAME"
+            echo "$VERSION_NAME" > "$CONTEXT/src/main/resources/versionnumber.txt"
+            ./gradlew "${PROJECT}:shadowJar"
+
+            docker build \
+              -f "$CONTEXT/$DOCKERFILE" \
+              -t "$ECR_REGISTRY/$REPOSITORY:$tag_new" \
+              -t "$ECR_REGISTRY/$REPOSITORY:$VERSION_NAME" \
+              "$CONTEXT"
+
+            docker push --all-tags "$ECR_REGISTRY/$REPOSITORY"
+          }
+
+          if [[ "$AFFECTED" == "true" ]]; then
+            build_and_push
+          else
+            echo "TRY RETAG $SERVICE ($REPOSITORY): $tag_old -> $tag_new, $VERSION_NAME"
+            if retag; then
+              echo "RETAG OK"
+            else
+              echo "RETAG FAILED -> BUILD"
+              build_and_push
+            fi
+          fi
