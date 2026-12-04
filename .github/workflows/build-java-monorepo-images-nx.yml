@@ -170,6 +170,12 @@ jobs:
             affected_graph="$all_graph"
           fi
 
+          # An entry that is new or changed since the comparison base counts as affected.
+          previous_applications="$RUNNER_TEMP/previous-applications.json"
+          if [[ -z "$BASE_SHA" ]] || ! git show "$BASE_SHA:$APPLICATIONS_FILE" > "$previous_applications" 2>/dev/null; then
+            echo '{}' > "$previous_applications"
+          fi
+
           shadowjar_projects='def shadowjar_projects:
             (.tasks.tasks // error("Expected an Nx task graph with tasks.tasks"))
             | [.[] | select(.target.target == "shadowJar") | .target.project];'
@@ -185,6 +191,7 @@ jobs:
 
           matrix=$(jq -c -n \
             --slurpfile applications "$APPLICATIONS_FILE" \
+            --slurpfile previous "$previous_applications" \
             --slurpfile all "$all_graph" \
             --slurpfile affected "$affected_graph" \
             "$shadowjar_projects"'
@@ -207,7 +214,7 @@ jobs:
                       context: $app.context,
                       dockerfile: ($app.dockerfile // "Dockerfile"),
                       repository: $app.repository,
-                      affected: any($affectedProjects[]; . == $project)
+                      affected: (any($affectedProjects[]; . == $project) or $previous[0][$project] != $app)
                     }
                   end
               )
