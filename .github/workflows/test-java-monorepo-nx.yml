@@ -1,0 +1,74 @@
+name: Test Java monorepo with Nx
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Runner label for the test job'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      nx_exclude:
+        description: 'Nx project pattern to leave out, for example the projects of an included build'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  test:
+    name: Check and test affected projects
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          ssh-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: 21
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # Pull requests compare against their target branch, pushes against the last successful run on the same branch.
+      - name: Set Nx comparison SHAs
+        uses: nrwl/nx-set-shas@v5
+        with:
+          main-branch-name: ${{ github.base_ref || github.ref_name }}
+      - name: Cache Nx installation
+        uses: actions/cache@v6
+        with:
+          path: .nx/installation
+          key: nx-installation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('nx.json') }}
+          restore-keys: nx-installation-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check formatting and test affected projects
+        env:
+          NX_EXCLUDE: ${{ inputs.nx_exclude }}
+        run: |
+          exclude_args=()
+          if [[ -n "$NX_EXCLUDE" ]]; then
+            exclude_args=(--exclude="$NX_EXCLUDE")
+          fi
+          ./nx affected -t spotlessCheck test "${exclude_args[@]}"
+          ./nx run-many -t jacocoTestReport "${exclude_args[@]}"
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
