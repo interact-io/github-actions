@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: 'ubuntu-latest'
+      nx_exclude:
+        description: 'Nx project pattern to leave out, for example the projects of an included build'
+        required: false
+        type: string
+        default: ''
     outputs:
       old_sha:
         description: 'Base SHA used for comparison'
@@ -143,46 +148,56 @@ jobs:
         id: matrix
         env:
           NX_WRAPPER_SKIP_INSTALL: 'true'
+          NX_EXCLUDE: ${{ inputs.nx_exclude }}
           BASE_SHA: ${{ steps.shas.outputs.base }}
           HEAD_SHA: ${{ steps.shas.outputs.head }}
           APPLICATIONS_FILE: ${{ inputs.applications_file }}
         run: |
           set -euo pipefail
 
-          task_graph="$RUNNER_TEMP/shadowjar-task-graph.json"
-          project_graph="$RUNNER_TEMP/project-graph.json"
-          if [[ -n "$BASE_SHA" ]]; then
-            ./nx affected -t shadowJar --base="$BASE_SHA" --head="$HEAD_SHA" --graph="$task_graph"
-          else
-            ./nx run-many -t shadowJar --graph="$task_graph"
+          exclude_args=()
+          if [[ -n "$NX_EXCLUDE" ]]; then
+            exclude_args=(--exclude="$NX_EXCLUDE")
           fi
-          ./nx graph --file="$project_graph"
+
+          # The task graphs hold the shadowJar tasks of all packaged and of the affected projects.
+          all_graph="$RUNNER_TEMP/all-shadowjar-tasks.json"
+          affected_graph="$RUNNER_TEMP/affected-shadowjar-tasks.json"
+          ./nx run-many -t shadowJar "${exclude_args[@]}" --graph="$all_graph"
+          if [[ -n "$BASE_SHA" ]]; then
+            ./nx affected -t shadowJar --base="$BASE_SHA" --head="$HEAD_SHA" "${exclude_args[@]}" --graph="$affected_graph"
+          else
+            affected_graph="$all_graph"
+          fi
+
+          shadowjar_projects='def shadowjar_projects:
+            (.tasks.tasks // error("Expected an Nx task graph with tasks.tasks"))
+            | [.[] | select(.target.target == "shadowJar") | .target.project];'
 
           jq -r -n \
             --slurpfile applications "$APPLICATIONS_FILE" \
-            --slurpfile projectGraph "$project_graph" \
-            '[$projectGraph[0].graph.nodes[] | select(.data.targets.shadowJar != null) | .name]
-              - ($applications[0] | keys) | sort | .[]' |
+            --slurpfile all "$all_graph" \
+            "$shadowjar_projects"'
+            ($all[0] | shadowjar_projects) - ($applications[0] | keys) | sort | .[]' |
             while IFS= read -r project; do
               echo "::notice::$project has a shadowJar target but no entry in $APPLICATIONS_FILE, so no image is built"
             done
 
           matrix=$(jq -c -n \
             --slurpfile applications "$APPLICATIONS_FILE" \
-            --slurpfile graph "$task_graph" \
-            --slurpfile projectGraph "$project_graph" '
+            --slurpfile all "$all_graph" \
+            --slurpfile affected "$affected_graph" \
+            "$shadowjar_projects"'
             ($applications[0] // error("Applications file is empty")) as $apps
-            | ($graph[0].tasks.tasks // error("Expected an Nx task graph with tasks.tasks")) as $tasks
-            | ($projectGraph[0].graph.nodes // error("Expected an Nx project graph with graph.nodes")) as $nodes
-            | [$tasks[] | select(.target.target == "shadowJar") | .target.project] as $affected
-            | [$nodes[] | select(.data.targets.shadowJar != null) | .name] as $packaged
+            | ($all[0] | shadowjar_projects) as $packaged
+            | ($affected[0] | shadowjar_projects) as $affectedProjects
             | $apps
             | to_entries
             | map(
                 .key as $project
                 | .value as $app
                 | if any($packaged[]; . == $project) | not then
-                    error("\($project) is registered but has no shadowJar target")
+                    error("\($project) is registered but has no shadowJar target or is excluded")
                   elif ($app.context // "" | length) == 0 or ($app.repository // "" | length) == 0 then
                     error("\($project) needs a context and a repository")
                   else
@@ -192,7 +207,7 @@ jobs:
                       context: $app.context,
                       dockerfile: ($app.dockerfile // "Dockerfile"),
                       repository: $app.repository,
-                      affected: any($affected[]; . == $project)
+                      affected: any($affectedProjects[]; . == $project)
                     }
                   end
               )
@@ -209,13 +224,18 @@ jobs:
         if: ${{ steps.matrix.outputs.any_affected == 'true' }}
         env:
           NX_WRAPPER_SKIP_INSTALL: 'true'
+          NX_EXCLUDE: ${{ inputs.nx_exclude }}
           BASE_SHA: ${{ steps.shas.outputs.base }}
           HEAD_SHA: ${{ steps.shas.outputs.head }}
         run: |
+          exclude_args=()
+          if [[ -n "$NX_EXCLUDE" ]]; then
+            exclude_args=(--exclude="$NX_EXCLUDE")
+          fi
           if [[ -n "$BASE_SHA" ]]; then
-            ./nx affected -t check --base="$BASE_SHA" --head="$HEAD_SHA"
+            ./nx affected -t check --base="$BASE_SHA" --head="$HEAD_SHA" "${exclude_args[@]}"
           else
-            ./nx run-many -t check
+            ./nx run-many -t check "${exclude_args[@]}"
           fi
 
   build-images:

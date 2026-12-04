@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: 'ubuntu-latest'
+      nx_exclude:
+        description: 'Nx project pattern to leave out, for example the projects of an included build'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -49,9 +54,15 @@ jobs:
           restore-keys: nx-installation-${{ runner.os }}-${{ runner.arch }}-
       # Gradle's build runs check (Spotless and tests) and assemble (including shadowJar).
       - name: Build affected projects
+        env:
+          NX_EXCLUDE: ${{ inputs.nx_exclude }}
         run: |
-          ./nx affected -t build
-          ./nx run-many -t jacocoTestReport
+          exclude_args=()
+          if [[ -n "$NX_EXCLUDE" ]]; then
+            exclude_args=(--exclude="$NX_EXCLUDE")
+          fi
+          ./nx affected -t build "${exclude_args[@]}"
+          ./nx run-many -t jacocoTestReport "${exclude_args[@]}"
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:

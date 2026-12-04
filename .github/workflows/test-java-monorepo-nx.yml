@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: 'ubuntu-latest'
+      nx_exclude:
+        description: 'Nx project pattern to leave out, for example the projects of an included build'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -48,9 +53,15 @@ jobs:
           key: nx-installation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('nx.json') }}
           restore-keys: nx-installation-${{ runner.os }}-${{ runner.arch }}-
       - name: Check formatting and test affected projects
+        env:
+          NX_EXCLUDE: ${{ inputs.nx_exclude }}
         run: |
-          ./nx affected -t spotlessCheck test
-          ./nx run-many -t jacocoTestReport
+          exclude_args=()
+          if [[ -n "$NX_EXCLUDE" ]]; then
+            exclude_args=(--exclude="$NX_EXCLUDE")
+          fi
+          ./nx affected -t spotlessCheck test "${exclude_args[@]}"
+          ./nx run-many -t jacocoTestReport "${exclude_args[@]}"
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
