@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       head_sha:
-        description: 'Override head SHA (for manual builds)'
+        description: 'Override head SHA (for manual builds); this full commit SHA is checked out, built and tagged'
         required: false
         type: string
       main_branch:
@@ -70,9 +70,11 @@ jobs:
       version_name: ${{ steps.version.outputs.name }}
       platform_sha: ${{ steps.platform.outputs.sha }}
     steps:
+      # Without a head_sha input, the checkout uses the commit of the triggering event.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.head_sha }}
           fetch-depth: 0
           submodules: recursive
           ssh-key: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -95,45 +97,46 @@ jobs:
         with:
           main-branch-name: ${{ inputs.main_branch }}
       # Checkout with fetch-depth: 0 already fetches all tags.
+      # The head is the checked-out commit, so the image tag, version and platform SHA match the built code.
       - name: Resolve comparison SHAs
         id: shas
         env:
           BASE_SHA_INPUT: ${{ inputs.base_sha }}
-          HEAD_SHA_INPUT: ${{ inputs.head_sha }}
           NX_BASE_SHA: ${{ steps.nx-shas.outputs.base }}
-          NX_HEAD_SHA: ${{ steps.nx-shas.outputs.head }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
         run: |
+          head=$(git rev-parse HEAD)
           if [[ -n "$BASE_SHA_INPUT" ]]; then
             base="$BASE_SHA_INPUT"
-            head="$HEAD_SHA_INPUT"
           elif [[ "$IS_TAG" == "true" ]]; then
             # Compare against the previous tag; without one, every application counts as affected.
-            if previous_tag=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null); then
+            if previous_tag=$(git describe --tags --abbrev=0 "${head}^" 2>/dev/null); then
               base=$(git rev-parse "${previous_tag}^{commit}")
             else
               base=""
             fi
-            head="$GITHUB_SHA"
           else
             base="$NX_BASE_SHA"
-            head="$NX_HEAD_SHA"
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "head=${head:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
       - name: Determine image version
         id: version
+        env:
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
         run: |
-          version=$(git describe --tags 2>/dev/null || echo "v0.0.0")
+          version=$(git describe --tags "$HEAD_SHA" 2>/dev/null || echo "v0.0.0")
           echo "name=$version" >> "$GITHUB_OUTPUT"
       - name: Determine platform SHA
         id: platform
+        env:
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
         run: |
           # Without a platform submodule, this repository is the platform itself.
-          if platform_sha=$(git rev-parse HEAD:platform 2>/dev/null); then
+          if platform_sha=$(git rev-parse "$HEAD_SHA:platform" 2>/dev/null); then
             echo "sha=$platform_sha" >> "$GITHUB_OUTPUT"
           else
-            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
           fi
       - name: Cache Nx installation
         uses: actions/cache@v6
@@ -258,6 +261,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.discover-services.outputs.new_sha }}
           fetch-depth: 0
           submodules: recursive
           ssh-key: ${{ secrets.SSH_PRIVATE_KEY }}
